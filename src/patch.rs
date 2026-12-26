@@ -682,16 +682,156 @@ enum IntegrityStatus {
 	Fixed = 4
 }
 
+// Fork-only fixes, applied on top of the upstream "fixed" files (which still come from Solstice's servers)
+// Each is an exact text replacement in one file. It's only applied to a file that matches the manifest's "fixed" hash,
+// and a file that already has it is treated as Fixed if undoing the replacement gives back the "fixed" hash
+// If upstream changes the file so the text no longer matches, the fix is skipped with a warning instead of guessing
+struct ForkFix {
+	filename: &'static str,
+	description: &'static str,
+	find: &'static str,
+	replace: &'static str
+}
+
+const FORK_FIXES: &[ForkFix] = &[
+	// The upstream patch registers the menu's JS bindings (lua, util, language, ...) only in OnBeginLoadingDocument.
+	// That callback reaches Lua via the main thread, so when the main thread is busy while the menu loads
+	// (e.g. remounting workshop addons), menu.html bootstraps Angular first, MenuController throws
+	// "ReferenceError: lua is not defined" and the whole menu is left uncompiled ({{Branch}}, {{Version}}, ...).
+	// Register the bindings before the first navigation too, and keep re-registering them for each new document.
+	ForkFix {
+		filename: "garrysmod/lua/menu/mainmenu.lua",
+		description: "register menu JS bindings before the page loads",
+		find: concat!(
+			"\tself.HTML.OnBeginLoadingDocument = function()\r\n",
+			"\t\tself.menuLoaded = true\r\n",
+			"\t\tif ( IsValid( pnlMainMenuFallback ) ) then pnlMainMenuFallback:Remove() end\r\n",
+			"\r\n",
+			"\t\tJS_Language( self.HTML )\r\n",
+			"\t\tJS_Utility( self.HTML )\r\n",
+			"\t\tJS_Workshop( self.HTML )\r\n",
+			"\t\tself.HTML:AddFunction( \"lua\", \"Run\", function( param, ... )\r\n",
+			"\t\t\tlocal args = { ... }\r\n",
+			"\t\t\tfor id, arg in pairs( args ) do\r\n",
+			"\t\t\t\tif ( isstring( arg ) ) then\r\n",
+			"\t\t\t\t\targs[ id ] = string.format( \"%q\", arg )\r\n",
+			"\t\t\t\tend\r\n",
+			"\t\t\tend\r\n",
+			"\r\n",
+			"\t\t\tRunString( param:format( unpack( args ) ) )\r\n",
+			"\t\tend )\r\n",
+			"\t\tself.HTML:AddFunction( \"lua\", \"PlaySound\", function( param ) surface.PlaySound( param ) end )\r\n",
+			"\tend\r\n",
+		),
+		replace: concat!(
+			"\t-- Register the Lua->JS bindings before the first navigation too. OnBeginLoadingDocument is delivered\r\n",
+			"\t-- via the main thread, so if that thread is busy (e.g. remounting workshop addons) it can run after\r\n",
+			"\t-- menu.html has already bootstrapped Angular, and MenuController throws \"lua is not defined\".\r\n",
+			"\tlocal function RegisterBindings()\r\n",
+			"\t\tJS_Language( self.HTML )\r\n",
+			"\t\tJS_Utility( self.HTML )\r\n",
+			"\t\tJS_Workshop( self.HTML )\r\n",
+			"\t\tself.HTML:AddFunction( \"lua\", \"Run\", function( param, ... )\r\n",
+			"\t\t\tlocal args = { ... }\r\n",
+			"\t\t\tfor id, arg in pairs( args ) do\r\n",
+			"\t\t\t\tif ( isstring( arg ) ) then\r\n",
+			"\t\t\t\t\targs[ id ] = string.format( \"%q\", arg )\r\n",
+			"\t\t\t\tend\r\n",
+			"\t\t\tend\r\n",
+			"\r\n",
+			"\t\t\tRunString( param:format( unpack( args ) ) )\r\n",
+			"\t\tend )\r\n",
+			"\t\tself.HTML:AddFunction( \"lua\", \"PlaySound\", function( param ) surface.PlaySound( param ) end )\r\n",
+			"\tend\r\n",
+			"\r\n",
+			"\tRegisterBindings()\r\n",
+			"\r\n",
+			"\tself.HTML.OnBeginLoadingDocument = function()\r\n",
+			"\t\tself.menuLoaded = true\r\n",
+			"\t\tif ( IsValid( pnlMainMenuFallback ) ) then pnlMainMenuFallback:Remove() end\r\n",
+			"\r\n",
+			"\t\t-- Re-register for each new document (needed with Site Isolation / renderer process swaps)\r\n",
+			"\t\tRegisterBindings()\r\n",
+			"\tend\r\n",
+		)
+	}
+];
+
+fn fork_fix_for(filename: &str) -> Option<&'static ForkFix> {
+	FORK_FIXES.iter().find(|fork_fix| fork_fix.filename == filename)
+}
+
+// Returns true if the file has the fork fix applied on top of the upstream "fixed" version
+fn fork_fix_is_applied(fork_fix: &ForkFix, contents: &str, fixed_hash: &str) -> bool {
+	contents.matches(fork_fix.replace).count() == 1
+		&& format!("{}", blake3::hash(contents.replacen(fork_fix.replace, fork_fix.find, 1).as_bytes())) == fixed_hash
+}
+
+fn apply_fork_fixes<W>(writer: fn() -> W, writer_is_interactive: bool, gmod_path: &Path, platform_branch_files: &IndexMap<String, IndexMap<String, String>>)
+where
+	W: std::io::Write + 'static
+{
+	for fork_fix in FORK_FIXES {
+		// Not every platform/branch has every file
+		let Some(hashes) = platform_branch_files.get(fork_fix.filename) else {
+			continue;
+		};
+
+		let file_parts: Vec<&str> = fork_fix.filename.split("/").collect();
+		let file_path = extend_pathbuf_and_return(gmod_path.to_path_buf(), &file_parts[..]);
+		let filename = fork_fix.filename;
+		let description = fork_fix.description;
+
+		let contents = match std::fs::read_to_string(&file_path) {
+			Ok(contents) => contents,
+			Err(error) => {
+				terminal_write(writer, format!("\t{}: {filename} ({description}): {error}", color_label("Skipped Fork Fix", "yellow", writer_is_interactive)).as_str(), true, None);
+				continue;
+			}
+		};
+
+		if format!("{}", blake3::hash(contents.as_bytes())) != hashes["fixed"] {
+			if fork_fix_is_applied(fork_fix, &contents, &hashes["fixed"]) {
+				terminal_write(writer, format!("\t{}: {filename} ({description})", color_label("Fork Fix Already Applied", "green", writer_is_interactive)).as_str(), true, None);
+			} else {
+				terminal_write(writer, format!("\t{}: {filename} ({description}): File doesn't match the patched version", color_label("Skipped Fork Fix", "yellow", writer_is_interactive)).as_str(), true, None);
+			}
+
+			continue;
+		}
+
+		if contents.matches(fork_fix.find).count() != 1 {
+			terminal_write(writer, format!("\t{}: {filename} ({description}): Upstream changed this file, the fork fix needs updating", color_label("Skipped Fork Fix", "yellow", writer_is_interactive)).as_str(), true, None);
+			continue;
+		}
+
+		match std::fs::write(&file_path, contents.replacen(fork_fix.find, fork_fix.replace, 1)) {
+			Ok(_) => {
+				terminal_write(writer, format!("\t{}: {filename} ({description})", color_label("Applied Fork Fix", "green", writer_is_interactive)).as_str(), true, None);
+			},
+			Err(error) => {
+				terminal_write(writer, format!("\t{}: {filename} ({description}): {error}", color_label("Failed to Apply Fork Fix", "red", writer_is_interactive)).as_str(), true, None);
+			}
+		}
+	}
+}
+
 fn determine_file_integrity_status(gmod_path: PathBuf, filename: &str, hashes: &IndexMap<String, String>) -> Result<IntegrityStatus, String> {
 	let file_parts: Vec<&str> = filename.split("/").collect();
 	let file_path = path_to_canonical_pathbuf(extend_pathbuf_and_return(gmod_path, &file_parts[..]), false);
 	let mut file_hash = BLANK_FILE_HASH.to_string();
 
-	if let Ok(file_path) = file_path {
-		file_hash = get_file_hash(&file_path)?;
+	if let Ok(file_path) = &file_path {
+		file_hash = get_file_hash(file_path)?;
 	}
 
 	if file_hash == hashes["fixed"] {
+		Ok(IntegrityStatus::Fixed)
+	} else if let Ok(file_path) = &file_path
+		&& let Some(fork_fix) = fork_fix_for(filename)
+		&& let Ok(contents) = std::fs::read_to_string(file_path)
+		&& fork_fix_is_applied(fork_fix, &contents, &hashes["fixed"]) {
+		// The upstream fixed file, plus our fork fix on top
 		Ok(IntegrityStatus::Fixed)
 	} else {
 		// File needs to be fixed...
@@ -1802,6 +1942,10 @@ where
 	} else {
 		terminal_write(writer, "No files need patching!", true, None);
 	}
+
+	// Apply fork-only fixes on top of the patched files
+	terminal_write(writer, "\nApplying fork fixes...", true, None);
+	apply_fork_fixes(writer, writer_is_interactive, &gmod_path, platform_branch_files);
 
 	// Make sure executables are executable on Linux and macOS
 	// TODO: Windows support...but at the time of writing it's not well supported in Rust
